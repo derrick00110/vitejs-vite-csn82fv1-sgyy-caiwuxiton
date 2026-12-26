@@ -2,26 +2,9 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Search, Filter, DollarSign, Download, Upload, Plus, Trash2, CheckCircle, GraduationCap, AlertCircle, Wallet, Cloud, Loader2 } from 'lucide-react';
 
-// 1. 你的专属云数据库配置
-import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
 import { blankBillDraft, formatPeriod, makePeriodKey, MONTH_LABELS, normalizeMonthLabel, resolveBillYear, yearChoices, yearForHistoricalSeed } from './billPeriod.ts';
+import { readFinanceCache, writeFinanceCache } from './financeCache.ts';
 
-const myFirebaseConfig = {
-  apiKey: "AIzaSyD525Z346nu8-g9t8b3yyn8udsk0619Lwg",
-  authDomain: "sgyy-caiwu-xiton.firebaseapp.com",
-  projectId: "sgyy-caiwu-xiton",
-  storageBucket: "sgyy-caiwu-xiton.firebasestorage.app",
-  messagingSenderId: "516196490269",
-  appId: "1:516196490269:web:adec80957112528fc6faf4",
-  measurementId: "G-5MWZ6YYGTH"
-};
-
-// 初始化数据库
-const app = initializeApp(myFirebaseConfig);
-const auth = getAuth(app);
-const db = getFirestore(app);
 const appId = 'shangu-music-app';
 
 // 原有的基础默认数据，仅在数据库为空时提供“一键导入”使用
@@ -95,9 +78,12 @@ const getMaxStage = (category) => category === '声乐高级' ? 4 : 2;
 
 export default function App() {
   const fileInputRef = useRef(null);
-  const [data, setData] = useState([]);
+  const firebaseRef = useRef(null);
+  const [data, setData] = useState(() => readFinanceCache());
   const [user, setUser] = useState(null);
-  const [isSyncing, setIsSyncing] = useState(true); 
+  const [isSyncing, setIsSyncing] = useState(true);
+  const [showingCache, setShowingCache] = useState(() => readFinanceCache().length > 0);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(() => readFinanceCache().length > 0); 
   
   const [searchTerm, setSearchTerm] = useState('');
   const [filterMonth, setFilterMonth] = useState('全部');
@@ -110,44 +96,65 @@ export default function App() {
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
   const [alertMessage, setAlertMessage] = useState('');
 
-  // 1. 初始化数据库授权登录
+  // 先画出本地缓存，再加载 Firebase。打开页面时不必空等登录和整表下载。
   useEffect(() => {
-    if (!auth) {
-      setIsSyncing(false);
-      return;
-    }
-    const initAuth = async () => {
+    let cancelled = false;
+    let unsubAuth = () => {};
+    let unsubSnap = () => {};
+
+    (async () => {
       try {
-        await signInAnonymously(auth);
+        const fb = await import('./firebaseClient.ts');
+        if (cancelled) return;
+        firebaseRef.current = fb;
+
+        unsubAuth = fb.onAuthStateChanged(fb.auth, async (nextUser) => {
+          if (cancelled) return;
+          if (!nextUser) {
+            try {
+              await fb.signInAnonymously(fb.auth);
+            } catch (err) {
+              console.error("数据库验证失败", err);
+              if (!cancelled) setIsSyncing(false);
+            }
+            return;
+          }
+
+          setUser(nextUser);
+          unsubSnap();
+          setIsSyncing(true);
+
+          const colRef = fb.collection(fb.db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances');
+          unsubSnap = fb.onSnapshot(colRef, (snapshot) => {
+            const docs = [];
+            snapshot.forEach(doc => docs.push(doc.data()));
+            docs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+            setData(docs);
+            writeFinanceCache(docs);
+            setHasLoadedOnce(true);
+            setShowingCache(false);
+            setIsSyncing(false);
+          }, (error) => {
+            console.error("读取云端数据失败", error);
+            setIsSyncing(false);
+          });
+        });
+        if (cancelled) {
+          unsubAuth();
+          unsubSnap();
+        }
       } catch (err) {
         console.error("数据库验证失败", err);
+        if (!cancelled) setIsSyncing(false);
       }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubAuth();
+      unsubSnap();
     };
-    initAuth();
-    const unsubscribe = onAuthStateChanged(auth, setUser);
-    return () => unsubscribe();
   }, []);
-
-  // 2. 监听云端数据库数据变化
-  useEffect(() => {
-    if (!user || !db) return;
-    setIsSyncing(true);
-    
-    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances');
-    
-    const unsubscribe = onSnapshot(colRef, (snapshot) => {
-      const docs = [];
-      snapshot.forEach(doc => docs.push(doc.data()));
-      docs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      setData(docs);
-      setIsSyncing(false);
-    }, (error) => {
-      console.error("读取云端数据失败", error);
-      setIsSyncing(false);
-    });
-
-    return () => unsubscribe();
-  }, [user]);
 
   // 业务逻辑：计算提成 — 支持多阶段（声乐高级4阶段，其他2阶段）
   const processData = (rawData) => {
@@ -215,10 +222,11 @@ export default function App() {
   }, [filteredData]);
 
   const updateCloudRecord = async (id, updates) => {
-    if (!user || !db) return;
+    const fb = firebaseRef.current;
+    if (!user || !fb?.db) return;
     try {
-      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', id);
-      await setDoc(docRef, updates, { merge: true });
+      const docRef = fb.doc(fb.db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', id);
+      await fb.setDoc(docRef, updates, { merge: true });
     } catch (err) {
       console.error("云端更新失败", err);
       setAlertMessage("数据同步失败，请检查网络！");
@@ -251,7 +259,8 @@ export default function App() {
 
   const handleAddSubmit = async (e) => {
     e.preventDefault();
-    if (!user || !db) {
+    const fb = firebaseRef.current;
+    if (!user || !fb?.db) {
       setAlertMessage("等待数据库连接中，请稍后再试...");
       return;
     }
@@ -271,8 +280,8 @@ export default function App() {
     setIsAddModalOpen(false);
     setNewRecord(blankBillDraft());
     
-    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', newItemId);
-    await setDoc(docRef, newItem);
+    const docRef = fb.doc(fb.db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', newItemId);
+    await fb.setDoc(docRef, newItem);
   };
 
   const handleEditPeriodSubmit = async (e) => {
@@ -292,22 +301,24 @@ export default function App() {
 
   const handleDelete = (id) => setDeleteConfirmId(id);
   const confirmDelete = async () => {
-    if (deleteConfirmId && user && db) {
-      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', deleteConfirmId);
-      await deleteDoc(docRef);
+    const fb = firebaseRef.current;
+    if (deleteConfirmId && user && fb?.db) {
+      const docRef = fb.doc(fb.db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', deleteConfirmId);
+      await fb.deleteDoc(docRef);
     }
     setDeleteConfirmId(null);
   };
 
   const injectDefaultDataToCloud = async () => {
-    if (!user || !db) return;
+    const fb = firebaseRef.current;
+    if (!user || !fb?.db) return;
     setAlertMessage('正在将原先的历史记录推送到云端数据库，大约需要5秒钟，请勿关闭页面...');
     try {
       let baseTime = Date.now() - 100000; 
       for (const item of defaultData) {
-        const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', item.id);
+        const docRef = fb.doc(fb.db, 'artifacts', appId, 'public', 'data', 'shanguyinyue_finances', item.id);
         const createdAt = baseTime + parseInt(item.id);
-        await setDoc(docRef, {
+        await fb.setDoc(docRef, {
           ...item,
           createdAt,
           // 种子账的 10/11/12 月发生在导入日之前，年份按 2025 写入；1 月、3 月按 2026。
@@ -334,7 +345,7 @@ export default function App() {
             <h1 className="text-2xl font-bold tracking-tight">山谷音乐财务系统 <span className="text-sm font-normal text-slate-500 ml-2 bg-slate-100 px-2 py-1 rounded">协同分步提成版</span></h1>
             <div className="flex items-center mt-2 space-x-2">
               {isSyncing ? (
-                <span className="flex items-center text-xs font-medium text-amber-500 bg-amber-50 px-2 py-1 rounded"><Loader2 size={12} className="animate-spin mr-1" /> 云端同步中...</span>
+                <span className="flex items-center text-xs font-medium text-amber-500 bg-amber-50 px-2 py-1 rounded"><Loader2 size={12} className="animate-spin mr-1" /> {showingCache ? '已显示上次账本，正在同步...' : '云端同步中...'}</span>
               ) : (
                 <span className="flex items-center text-xs font-medium text-emerald-600 bg-emerald-50 px-2 py-1 rounded"><Cloud size={12} className="mr-1" /> 已接入实时云端数据库</span>
               )}
@@ -354,7 +365,7 @@ export default function App() {
               <DollarSign size={18} className="mr-1 text-emerald-500" />
               <span className="text-sm font-medium">总收学费 ({filterMonth === '全部' ? '当前筛选' : (periodFilters.find(period => period.key === filterMonth)?.label || '当前筛选')})</span>
             </div>
-            <h2 className="text-2xl font-bold text-slate-800">¥{metrics.totalRevenue.toLocaleString()}</h2>
+            {!hasLoadedOnce && isSyncing ? <div className="h-8 w-28 bg-slate-200 rounded animate-pulse"></div> : <h2 className="text-2xl font-bold text-slate-800">¥{metrics.totalRevenue.toLocaleString()}</h2>}
           </div>
           
           <div className="bg-white rounded-2xl p-5 shadow-sm border border-slate-200">
@@ -362,7 +373,7 @@ export default function App() {
               <Wallet size={18} className="mr-1 text-blue-500" />
               <span className="text-sm font-medium">已付老师总计</span>
             </div>
-            <h2 className="text-2xl font-bold text-slate-800">¥{metrics.totalPaid.toLocaleString()}</h2>
+            {!hasLoadedOnce && isSyncing ? <div className="h-8 w-28 bg-slate-200 rounded animate-pulse"></div> : <h2 className="text-2xl font-bold text-slate-800">¥{metrics.totalPaid.toLocaleString()}</h2>}
           </div>
 
           <div className="bg-rose-50 rounded-2xl p-5 shadow-sm border border-rose-100 relative overflow-hidden">
@@ -374,7 +385,7 @@ export default function App() {
                 <AlertCircle size={18} className="mr-1" />
                 <span className="text-sm font-bold">当期急需结算</span>
               </div>
-              <h2 className="text-2xl font-bold text-rose-700">¥{metrics.totalCurrentPending.toLocaleString()}</h2>
+              {!hasLoadedOnce && isSyncing ? <div className="h-8 w-28 bg-rose-100 rounded animate-pulse"></div> : <h2 className="text-2xl font-bold text-rose-700">¥{metrics.totalCurrentPending.toLocaleString()}</h2>}
               <p className="text-xs text-rose-600 mt-1 opacity-80">当前欠老师的钱</p>
             </div>
           </div>
@@ -384,7 +395,7 @@ export default function App() {
               <GraduationCap size={18} className="mr-1 text-purple-500" />
               <span className="text-sm font-medium">未来阶段预留</span>
             </div>
-            <h2 className="text-2xl font-bold text-slate-600">¥{metrics.totalFuturePending.toLocaleString()}</h2>
+            {!hasLoadedOnce && isSyncing ? <div className="h-8 w-28 bg-slate-200 rounded animate-pulse"></div> : <h2 className="text-2xl font-bold text-slate-600">¥{metrics.totalFuturePending.toLocaleString()}</h2>}
             <p className="text-xs text-slate-500 mt-1">后续阶段需支付的剩余提成</p>
           </div>
         </div>
@@ -435,7 +446,23 @@ export default function App() {
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 
-                {filteredData.length === 0 && !isSyncing && (
+                {filteredData.length === 0 && isSyncing && !hasLoadedOnce && (
+                  Array.from({ length: 6 }).map((_, index) => (
+                    <tr key={`skeleton-${index}`} className="animate-pulse">
+                      <td className="px-4 py-4">
+                        <div className="h-4 w-40 bg-slate-200 rounded"></div>
+                        <div className="h-3 w-28 bg-slate-100 rounded mt-2"></div>
+                      </td>
+                      <td className="px-4 py-4"><div className="h-4 w-16 bg-slate-200 rounded"></div></td>
+                      <td className="px-4 py-4"><div className="h-4 w-24 bg-slate-100 rounded"></div></td>
+                      <td className="px-4 py-4"><div className="h-4 w-28 bg-slate-100 rounded"></div></td>
+                      <td className="px-4 py-4"><div className="h-4 w-12 bg-slate-100 rounded"></div></td>
+                      <td className="px-4 py-4"><div className="h-4 w-32 bg-slate-100 rounded ml-auto"></div></td>
+                    </tr>
+                  ))
+                )}
+
+                {filteredData.length === 0 && !isSyncing && hasLoadedOnce && (
                   <tr>
                     <td colSpan="6" className="px-4 py-16 text-center text-slate-500">
                       <div className="flex flex-col items-center justify-center">
